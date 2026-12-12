@@ -2,6 +2,7 @@ import argparse
 import os
 import re
 import sys
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -16,7 +17,8 @@ YTM_PACKAGE = "com.google.android.apps.youtube.music"
 PATCHES_WEB_URL = "https://reseam.app/vi/patches/"
 
 # Bắt buộc đủ 3 cụm X.Y.Z (ví dụ: 21.37.42, 20.26.46, 21.23.492)
-FULL_VER_RE = re.compile(r"\b(\d{1,2})\.(\d{1,3})\.(\d{1,3})\b")
+FULL_VER_RE = re.compile(r"(?<![\d.])(\d{1,2})\.(\d{1,3})\.(\d{1,3})(?![\d.])")
+VERSION_HINT_RE = re.compile(r"\b(versions?|compatible|packages?)\b", re.IGNORECASE)
 
 # Giới hạn dải major hợp lệ cho từng app
 YT_MAJOR_MIN, YT_MAJOR_MAX = 19, 30
@@ -50,11 +52,26 @@ def fetch_text(url: str, timeout: int = 20) -> str:
         url,
         headers={
             "User-Agent": USER_AGENT,
-            "Accept": "*/*",
+            "Accept": "text/html,application/xhtml+xml,application/javascript,*/*;q=0.8",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="ignore")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            charset = resp.headers.get_content_charset() or "utf-8"
+            return resp.read().decode(charset, errors="ignore")
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"HTTP {exc.code} when fetching {url}") from exc
+
+
+def extract_versions_from_slice(
+    slice_text: str, major_min: int, major_max: int
+) -> set[str]:
+    matched: set[str] = set()
+    for major_s, minor_s, patch_s in FULL_VER_RE.findall(slice_text):
+        candidate = f"{int(major_s)}.{int(minor_s)}.{int(patch_s)}"
+        if is_valid_full_version(candidate, major_min, major_max):
+            matched.add(candidate)
+    return matched
 
 
 def extract_full_versions_near_package(
@@ -62,16 +79,39 @@ def extract_full_versions_near_package(
 ) -> set[str]:
     found: set[str] = set()
     start = 0
+    pkg_len = len(pkg_name)
+
     while True:
         idx = text.find(pkg_name, start)
         if idx == -1:
             break
-        chunk = text[max(0, idx - 500) : min(len(text), idx + 8000)]
-        for major_s, minor_s, patch_s in FULL_VER_RE.findall(chunk):
-            candidate = f"{int(major_s)}.{int(minor_s)}.{int(patch_s)}"
-            if is_valid_full_version(candidate, major_min, major_max):
-                found.add(candidate)
-        start = idx + len(pkg_name)
+
+        left = max(0, idx - 200)
+        right = min(len(text), idx + 2200)
+        chunk = text[left:right]
+
+        # Cắt nếu gặp một package Android khác nằm sau vị trí hiện tại
+        search_after = (idx - left) + pkg_len
+        next_pkg_idx = chunk.find("com.google.android.", search_after)
+        if next_pkg_idx != -1:
+            chunk = chunk[:next_pkg_idx]
+
+        # Nếu có từ khóa liên quan tới version/package, ưu tiên lấy trong vùng quanh từ khóa
+        hinted_versions: set[str] = set()
+        for m in VERSION_HINT_RE.finditer(chunk):
+            h_start = max(0, m.start() - 80)
+            h_end = min(len(chunk), m.end() + 450)
+            hinted_versions.update(
+                extract_versions_from_slice(chunk[h_start:h_end], major_min, major_max)
+            )
+
+        if hinted_versions:
+            found.update(hinted_versions)
+        else:
+            found.update(extract_versions_from_slice(chunk, major_min, major_max))
+
+        start = idx + pkg_len
+
     return found
 
 
@@ -85,7 +125,9 @@ def scan_bundle(bundle_path: str) -> tuple[set[str], set[str]]:
 
     try:
         with zipfile.ZipFile(bundle_path, "r") as zf:
-            for name in zf.namelist():
+            for name in sorted(zf.namelist()):
+                if name.endswith("/"):
+                    continue
                 raw = zf.read(name).decode("utf-8", errors="ignore")
                 yt_found.update(
                     extract_full_versions_near_package(
@@ -101,6 +143,16 @@ def scan_bundle(bundle_path: str) -> tuple[set[str], set[str]]:
         print(f"Zip inspection note: {exc}")
 
     return yt_found, ytm_found
+
+
+def resolve_js_url(base_url: str, path: str) -> str:
+    if path.startswith("https://") or path.startswith("http://"):
+        return path
+    if path.startswith("//"):
+        return "https:" + path
+    if path.startswith("/"):
+        return "https://reseam.app" + path
+    return base_url.rstrip("/") + "/" + path.lstrip("/")
 
 
 def scan_web(url: str) -> tuple[set[str], set[str]]:
@@ -120,14 +172,9 @@ def scan_web(url: str) -> tuple[set[str], set[str]]:
             )
         )
 
-        js_paths = set(re.findall(r"""["']([^"']*\.js[^"']*)["']""", html))
-        for path in list(js_paths)[:25]:
-            if path.startswith("/"):
-                js_url = "https://reseam.app" + path
-            elif path.startswith("http"):
-                js_url = path
-            else:
-                js_url = url.rstrip("/") + "/" + path.lstrip("/")
+        js_paths = sorted(set(re.findall(r"""["']([^"']*\.js(?:\?[^"']*)?)["']""", html)))
+        for path in js_paths[:30]:
+            js_url = resolve_js_url(url, path)
             try:
                 js_text = fetch_text(js_url)
                 yt_found.update(
@@ -168,6 +215,11 @@ def parse_args():
     parser.add_argument("--yt-out", default="youtube.txt", help="Output file path for YT version")
     parser.add_argument("--ytm-out", default="youtube_music.txt", help="Output file path for YTM version")
     parser.add_argument("--env-file", default="", help="Optional path to write YT_VER=... and YTM_VER=...")
+    parser.add_argument(
+        "--allow-any-major",
+        action="store_true",
+        help="Allow manual override versions outside configured major ranges",
+    )
     return parser.parse_args()
 
 
@@ -176,23 +228,35 @@ def main():
     yt_ver = args.yt_version.strip()
     ytm_ver = args.ytm_version.strip()
 
-    if yt_ver and not is_valid_full_version(yt_ver, 1, 99):
-        print(f"ERROR: Provided YT version '{yt_ver}' is not full X.Y.Z format.")
+    yt_min = 1 if args.allow_any_major else YT_MAJOR_MIN
+    yt_max = 99 if args.allow_any_major else YT_MAJOR_MAX
+    ytm_min = 1 if args.allow_any_major else YTM_MAJOR_MIN
+    ytm_max = 99 if args.allow_any_major else YTM_MAJOR_MAX
+
+    if yt_ver and not is_valid_full_version(yt_ver, yt_min, yt_max):
+        print(f"ERROR: Provided YT version '{yt_ver}' is invalid or outside major {yt_min}-{yt_max}.")
         sys.exit(1)
-    if ytm_ver and not is_valid_full_version(ytm_ver, 1, 99):
-        print(f"ERROR: Provided YTM version '{ytm_ver}' is not full X.Y.Z format.")
+    if ytm_ver and not is_valid_full_version(ytm_ver, ytm_min, ytm_max):
+        print(f"ERROR: Provided YTM version '{ytm_ver}' is invalid or outside major {ytm_min}-{ytm_max}.")
         sys.exit(1)
 
     yt_candidates: set[str] = set()
     ytm_candidates: set[str] = set()
+    source_used = "override"
 
     if not yt_ver or not ytm_ver:
         b_yt, b_ytm = scan_bundle(args.bundle)
-        yt_candidates.update(b_yt)
-        ytm_candidates.update(b_ytm)
+        if b_yt or b_ytm:
+            source_used = "bundle"
+        if not yt_ver:
+            yt_candidates.update(b_yt)
+        if not ytm_ver:
+            ytm_candidates.update(b_ytm)
 
     if (not yt_ver and not yt_candidates) or (not ytm_ver and not ytm_candidates):
         w_yt, w_ytm = scan_web(PATCHES_WEB_URL)
+        if w_yt or w_ytm:
+            source_used = "bundle+web" if source_used == "bundle" else "web"
         if not yt_ver:
             yt_candidates.update(w_yt)
         if not ytm_ver:
@@ -201,6 +265,7 @@ def main():
     yt_sorted = sorted(yt_candidates, key=ver_tuple)
     ytm_sorted = sorted(ytm_candidates, key=ver_tuple)
 
+    print(f"Source used: {source_used}")
     print("All matched full YT versions:", yt_sorted)
     print("All matched full YTM versions:", ytm_sorted)
 
