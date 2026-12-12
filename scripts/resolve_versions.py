@@ -18,7 +18,7 @@ PATCHES_WEB_URL = "https://reseam.app/vi/patches/"
 
 # Bắt buộc đủ 3 cụm X.Y.Z (ví dụ: 21.37.42, 20.26.46, 21.23.492)
 FULL_VER_RE = re.compile(r"(?<![\d.])(\d{1,2})\.(\d{1,3})\.(\d{1,3})(?![\d.])")
-VERSION_HINT_RE = re.compile(r"\b(versions?|compatible|packages?)\b", re.IGNORECASE)
+VERSION_HINT_RE = re.compile(r"\b(?:versions?|target_?versions?)\b", re.IGNORECASE)
 
 # Giới hạn dải major hợp lệ cho từng app
 YT_MAJOR_MIN, YT_MAJOR_MAX = 19, 30
@@ -64,18 +64,33 @@ def fetch_text(url: str, timeout: int = 20) -> str:
 
 
 def extract_versions_from_slice(
-    slice_text: str, major_min: int, major_max: int
+    slice_text: str,
+    major_min: int,
+    major_max: int,
+    origin: str = "",
+    debug: bool = False,
 ) -> set[str]:
     matched: set[str] = set()
-    for major_s, minor_s, patch_s in FULL_VER_RE.findall(slice_text):
+    for m in FULL_VER_RE.finditer(slice_text):
+        major_s, minor_s, patch_s = m.groups()
         candidate = f"{int(major_s)}.{int(minor_s)}.{int(patch_s)}"
         if is_valid_full_version(candidate, major_min, major_max):
             matched.add(candidate)
+            if debug or candidate == "26.49.100":
+                s = max(0, m.start() - 80)
+                e = min(len(slice_text), m.end() + 80)
+                snippet = " ".join(slice_text[s:e].split())
+                print(f"[DEBUG] matched={candidate} origin={origin} context={snippet!r}")
     return matched
 
 
 def extract_full_versions_near_package(
-    text: str, pkg_name: str, major_min: int, major_max: int
+    text: str,
+    pkg_name: str,
+    major_min: int,
+    major_max: int,
+    origin: str = "",
+    debug: bool = False,
 ) -> set[str]:
     found: set[str] = set()
     start = 0
@@ -86,8 +101,8 @@ def extract_full_versions_near_package(
         if idx == -1:
             break
 
-        left = max(0, idx - 200)
-        right = min(len(text), idx + 2200)
+        left = max(0, idx - 120)
+        right = min(len(text), idx + 1200)
         chunk = text[left:right]
 
         # Cắt nếu gặp một package Android khác nằm sau vị trí hiện tại
@@ -96,26 +111,40 @@ def extract_full_versions_near_package(
         if next_pkg_idx != -1:
             chunk = chunk[:next_pkg_idx]
 
-        # Nếu có từ khóa liên quan tới version/package, ưu tiên lấy trong vùng quanh từ khóa
+        # Chỉ quét quanh từ khóa liên quan tới version
         hinted_versions: set[str] = set()
         for m in VERSION_HINT_RE.finditer(chunk):
-            h_start = max(0, m.start() - 80)
-            h_end = min(len(chunk), m.end() + 450)
+            h_start = max(0, m.start() - 40)
+            h_end = min(len(chunk), m.end() + 300)
             hinted_versions.update(
-                extract_versions_from_slice(chunk[h_start:h_end], major_min, major_max)
+                extract_versions_from_slice(
+                    chunk[h_start:h_end],
+                    major_min,
+                    major_max,
+                    origin=f"{origin}:hint",
+                    debug=debug,
+                )
             )
 
         if hinted_versions:
             found.update(hinted_versions)
         else:
-            found.update(extract_versions_from_slice(chunk, major_min, major_max))
+            found.update(
+                extract_versions_from_slice(
+                    chunk,
+                    major_min,
+                    major_max,
+                    origin=f"{origin}:fallback",
+                    debug=debug,
+                )
+            )
 
         start = idx + pkg_len
 
     return found
 
 
-def scan_bundle(bundle_path: str) -> tuple[set[str], set[str]]:
+def scan_bundle(bundle_path: str, debug: bool = False) -> tuple[set[str], set[str]]:
     yt_found: set[str] = set()
     ytm_found: set[str] = set()
 
@@ -129,14 +158,15 @@ def scan_bundle(bundle_path: str) -> tuple[set[str], set[str]]:
                 if name.endswith("/"):
                     continue
                 raw = zf.read(name).decode("utf-8", errors="ignore")
+                origin = f"bundle:{name}"
                 yt_found.update(
                     extract_full_versions_near_package(
-                        raw, YT_PACKAGE, YT_MAJOR_MIN, YT_MAJOR_MAX
+                        raw, YT_PACKAGE, YT_MAJOR_MIN, YT_MAJOR_MAX, origin=origin, debug=debug
                     )
                 )
                 ytm_found.update(
                     extract_full_versions_near_package(
-                        raw, YTM_PACKAGE, YTM_MAJOR_MIN, YTM_MAJOR_MAX
+                        raw, YTM_PACKAGE, YTM_MAJOR_MIN, YTM_MAJOR_MAX, origin=origin, debug=debug
                     )
                 )
     except Exception as exc:
@@ -155,7 +185,7 @@ def resolve_js_url(base_url: str, path: str) -> str:
     return base_url.rstrip("/") + "/" + path.lstrip("/")
 
 
-def scan_web(url: str) -> tuple[set[str], set[str]]:
+def scan_web(url: str, debug: bool = False) -> tuple[set[str], set[str]]:
     yt_found: set[str] = set()
     ytm_found: set[str] = set()
 
@@ -163,12 +193,12 @@ def scan_web(url: str) -> tuple[set[str], set[str]]:
         html = fetch_text(url)
         yt_found.update(
             extract_full_versions_near_package(
-                html, YT_PACKAGE, YT_MAJOR_MIN, YT_MAJOR_MAX
+                html, YT_PACKAGE, YT_MAJOR_MIN, YT_MAJOR_MAX, origin="web:html", debug=debug
             )
         )
         ytm_found.update(
             extract_full_versions_near_package(
-                html, YTM_PACKAGE, YTM_MAJOR_MIN, YTM_MAJOR_MAX
+                html, YTM_PACKAGE, YTM_MAJOR_MIN, YTM_MAJOR_MAX, origin="web:html", debug=debug
             )
         )
 
@@ -177,14 +207,15 @@ def scan_web(url: str) -> tuple[set[str], set[str]]:
             js_url = resolve_js_url(url, path)
             try:
                 js_text = fetch_text(js_url)
+                origin = f"web:js:{js_url}"
                 yt_found.update(
                     extract_full_versions_near_package(
-                        js_text, YT_PACKAGE, YT_MAJOR_MIN, YT_MAJOR_MAX
+                        js_text, YT_PACKAGE, YT_MAJOR_MIN, YT_MAJOR_MAX, origin=origin, debug=debug
                     )
                 )
                 ytm_found.update(
                     extract_full_versions_near_package(
-                        js_text, YTM_PACKAGE, YTM_MAJOR_MIN, YTM_MAJOR_MAX
+                        js_text, YTM_PACKAGE, YTM_MAJOR_MIN, YTM_MAJOR_MAX, origin=origin, debug=debug
                     )
                 )
             except Exception:
@@ -220,6 +251,11 @@ def parse_args():
         action="store_true",
         help="Allow manual override versions outside configured major ranges",
     )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Print matched origins and surrounding context",
+    )
     return parser.parse_args()
 
 
@@ -245,7 +281,7 @@ def main():
     source_used = "override"
 
     if not yt_ver or not ytm_ver:
-        b_yt, b_ytm = scan_bundle(args.bundle)
+        b_yt, b_ytm = scan_bundle(args.bundle, debug=args.debug)
         if b_yt or b_ytm:
             source_used = "bundle"
         if not yt_ver:
@@ -254,7 +290,7 @@ def main():
             ytm_candidates.update(b_ytm)
 
     if (not yt_ver and not yt_candidates) or (not ytm_ver and not ytm_candidates):
-        w_yt, w_ytm = scan_web(PATCHES_WEB_URL)
+        w_yt, w_ytm = scan_web(PATCHES_WEB_URL, debug=args.debug)
         if w_yt or w_ytm:
             source_used = "bundle+web" if source_used == "bundle" else "web"
         if not yt_ver:
