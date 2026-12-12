@@ -20,6 +20,9 @@ PATCHES_WEB_URL = "https://reseam.app/vi/patches/"
 FULL_VER_RE = re.compile(r"(?<![\d.])(\d{1,2})\.(\d{1,3})\.(\d{1,3})(?![\d.])")
 VERSION_HINT_RE = re.compile(r"\b(?:versions?|target_?versions?)\b", re.IGNORECASE)
 
+# Bỏ qua các file nhị phân/code dễ chứa chuỗi User-Agent giả lập
+SKIP_BUNDLE_EXTENSIONS = (".dex", ".so", ".art", ".oat", ".vdex", ".png", ".jpg", ".webp")
+
 # Giới hạn dải major hợp lệ cho từng app
 YT_MAJOR_MIN, YT_MAJOR_MAX = 19, 30
 YTM_MAJOR_MIN, YTM_MAJOR_MAX = 7, 15
@@ -63,6 +66,16 @@ def fetch_text(url: str, timeout: int = 20) -> str:
         raise RuntimeError(f"HTTP {exc.code} when fetching {url}") from exc
 
 
+def looks_like_user_agent(context_text: str) -> bool:
+    lowered = context_text.lower()
+    return (
+        "youtube.creator/" in lowered
+        or ("linux;" in lowered and "android " in lowered)
+        or "dalvik/" in lowered
+        or "okhttp/" in lowered
+    )
+
+
 def extract_versions_from_slice(
     slice_text: str,
     major_min: int,
@@ -74,14 +87,35 @@ def extract_versions_from_slice(
     for m in FULL_VER_RE.finditer(slice_text):
         major_s, minor_s, patch_s = m.groups()
         candidate = f"{int(major_s)}.{int(minor_s)}.{int(patch_s)}"
-        if is_valid_full_version(candidate, major_min, major_max):
-            matched.add(candidate)
-            if debug or candidate == "26.49.100":
-                s = max(0, m.start() - 80)
-                e = min(len(slice_text), m.end() + 80)
-                snippet = " ".join(slice_text[s:e].split())
-                print(f"[DEBUG] matched={candidate} origin={origin} context={snippet!r}")
+        if not is_valid_full_version(candidate, major_min, major_max):
+            continue
+
+        s = max(0, m.start() - 80)
+        e = min(len(slice_text), m.end() + 80)
+        ctx = slice_text[s:e]
+
+        if looks_like_user_agent(ctx):
+            if debug:
+                snippet = " ".join(ctx.split())
+                print(f"[DEBUG] skipped(user-agent)={candidate} origin={origin} context={snippet!r}")
+            continue
+
+        matched.add(candidate)
+        if debug:
+            snippet = " ".join(ctx.split())
+            print(f"[DEBUG] matched={candidate} origin={origin} context={snippet!r}")
+
     return matched
+
+
+def is_exact_package_match(text: str, idx: int, pkg_name: str) -> bool:
+    # Nếu ngay sau pkg_name là ký tự chữ/số/dấu chấm (ví dụ .apps.youtube.creator) thì không phải package khớp đúng
+    end_idx = idx + len(pkg_name)
+    if end_idx < len(text):
+        nxt = text[end_idx]
+        if nxt.isalnum() or nxt in "._-":
+            return False
+    return True
 
 
 def extract_full_versions_near_package(
@@ -100,6 +134,10 @@ def extract_full_versions_near_package(
         idx = text.find(pkg_name, start)
         if idx == -1:
             break
+
+        if not is_exact_package_match(text, idx, pkg_name):
+            start = idx + pkg_len
+            continue
 
         left = max(0, idx - 120)
         right = min(len(text), idx + 1200)
@@ -155,7 +193,10 @@ def scan_bundle(bundle_path: str, debug: bool = False) -> tuple[set[str], set[st
     try:
         with zipfile.ZipFile(bundle_path, "r") as zf:
             for name in sorted(zf.namelist()):
-                if name.endswith("/"):
+                lower_name = name.lower()
+                if name.endswith("/") or lower_name.endswith(SKIP_BUNDLE_EXTENSIONS):
+                    if debug and not name.endswith("/"):
+                        print(f"[DEBUG] skipped entry={name}")
                     continue
                 raw = zf.read(name).decode("utf-8", errors="ignore")
                 origin = f"bundle:{name}"
