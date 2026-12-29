@@ -1,4 +1,4 @@
-name: Build YouTube & YouTube Music (Reseam & RVX)
+name: Build YouTube & YouTube Music (Reseam)
 
 on:
   workflow_dispatch:
@@ -10,16 +10,6 @@ on:
         type: string
       ytm_version:
         description: 'Phiên bản YouTube Music Reseam (để trống để tự dò tự động)'
-        required: false
-        default: ''
-        type: string
-      rvx_yt_version:
-        description: 'Phiên bản YouTube RVX / lavinhoque33 (để trống để tự dò tự động)'
-        required: false
-        default: ''
-        type: string
-      rvx_ytm_version:
-        description: 'Phiên bản YouTube Music RVX / lavinhoque33 (để trống để tự dò tự động)'
         required: false
         default: ''
         type: string
@@ -35,6 +25,10 @@ permissions:
   contents: write
   actions: write
 
+concurrency:
+  group: build-reseam
+  cancel-in-progress: false
+
 jobs:
   check-updates:
     runs-on: ubuntu-latest
@@ -42,20 +36,20 @@ jobs:
       should_build: ${{ steps.check.outputs.should_build }}
       cli_tag: ${{ steps.check.outputs.cli_tag }}
       patches_tag: ${{ steps.check.outputs.patches_tag }}
-      morphe_cli_tag: ${{ steps.check.outputs.morphe_cli_tag }}
-      rvx_patches_tag: ${{ steps.check.outputs.rvx_patches_tag }}
-      morphe_cli_raw_tag: ${{ steps.check.outputs.morphe_cli_raw_tag }}
-      rvx_patches_raw_tag: ${{ steps.check.outputs.rvx_patches_raw_tag }}
+      cli_raw_tag: ${{ steps.check.outputs.cli_raw_tag }}
+      patches_raw_tag: ${{ steps.check.outputs.patches_raw_tag }}
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Check Reseam & RVX (lavinhoque33) Against Latest Release Changelog
+      - name: Check Reseam CLI & Patches Against Latest reseam-* Release
         id: check
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE: reseam
+          TAG_PREFIX: reseam-
           FORCE_BUILD: ${{ inputs.force_build }}
         run: python3 scripts/check_updates.py
 
@@ -68,11 +62,11 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 21
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
-          java-version: '21'
+          java-version: '17'
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -82,14 +76,38 @@ jobs:
       - name: Download Reseam CLI & Patches Bundle
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLI_TAG: ${{ needs.check-updates.outputs.cli_raw_tag }}
+          PATCHES_TAG: ${{ needs.check-updates.outputs.patches_raw_tag }}
         run: |
           mkdir -p work
           cd work
 
-          # 1. Tải Reseam CLI mới nhất từ Reseam/reseam
-          CLI_URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-            https://api.github.com/repos/Reseam/reseam/releases/latest \
-            | python3 -c 'import json,re,sys; assets=json.load(sys.stdin).get("assets",[]); urls=[a["browser_download_url"] for a in assets if re.search(r"linux.*(x64|amd64)|x86_64.*linux", a["name"], re.I)]; print(urls[0] if urls else "")')
+          # 1. Tải Reseam CLI từ Reseam/reseam
+          CLI_URL=$(python3 - <<'PY'
+          import json, os, re, urllib.request
+          token = os.environ.get("GH_TOKEN", "")
+          tag = os.environ.get("CLI_TAG", "").strip()
+          urls = []
+          if tag:
+              urls.append(f"https://api.github.com/repos/Reseam/reseam/releases/tags/{tag}")
+          urls.append("https://api.github.com/repos/Reseam/reseam/releases/latest")
+          headers = {"User-Agent": "github-actions-reseam-builder", "Accept": "application/vnd.github+json"}
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+          for url in urls:
+              try:
+                  req = urllib.request.Request(url, headers=headers)
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      data = json.loads(r.read().decode("utf-8"))
+                  for a in data.get("assets", []):
+                      if re.search(r"linux.*(x64|amd64)|x86_64.*linux", a["name"], re.I):
+                          print(a["browser_download_url"])
+                          raise SystemExit(0)
+              except Exception:
+                  continue
+          raise SystemExit("Could not find Reseam Linux x64 CLI asset")
+          PY
+          )
           echo "Downloading Reseam CLI: $CLI_URL"
           curl -fL "$CLI_URL" -o reseam_pkg
           if file reseam_pkg | grep -q "gzip"; then
@@ -103,79 +121,34 @@ jobs:
           chmod +x "$RESEAM_BIN"
           echo "RESEAM_BIN=$(pwd)/${RESEAM_BIN#./}" >> "$GITHUB_ENV"
 
-          # 2. Tải gói patches (.reseam) mới nhất từ Reseam/patches
-          BUNDLE_URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-            https://api.github.com/repos/Reseam/patches/releases/latest \
-            | python3 -c 'import json,sys; assets=json.load(sys.stdin).get("assets",[]); urls=[a["browser_download_url"] for a in assets if a["name"].lower().endswith(".reseam")]; print(urls[0] if urls else "")')
+          # 2. Tải gói patches (.reseam) từ Reseam/patches
+          BUNDLE_URL=$(python3 - <<'PY'
+          import json, os, urllib.request
+          token = os.environ.get("GH_TOKEN", "")
+          tag = os.environ.get("PATCHES_TAG", "").strip()
+          urls = []
+          if tag:
+              urls.append(f"https://api.github.com/repos/Reseam/patches/releases/tags/{tag}")
+          urls.append("https://api.github.com/repos/Reseam/patches/releases/latest")
+          headers = {"User-Agent": "github-actions-reseam-builder", "Accept": "application/vnd.github+json"}
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+          for url in urls:
+              try:
+                  req = urllib.request.Request(url, headers=headers)
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      data = json.loads(r.read().decode("utf-8"))
+                  for a in data.get("assets", []):
+                      if a["name"].lower().endswith(".reseam"):
+                          print(a["browser_download_url"])
+                          raise SystemExit(0)
+              except Exception:
+                  continue
+          raise SystemExit("Could not find Reseam .reseam bundle asset")
+          PY
+          )
           echo "Downloading Reseam Bundle: $BUNDLE_URL"
           curl -fL "$BUNDLE_URL" -o patches.reseam
-
-      - name: Download Morphe CLI & RVX (lavinhoque33) Patches Bundle
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MORPHE_TAG: ${{ needs.check-updates.outputs.morphe_cli_raw_tag }}
-          RVX_TAG: ${{ needs.check-updates.outputs.rvx_patches_raw_tag }}
-        run: |
-          mkdir -p work
-          cd work
-
-          # 1. Tải Morphe CLI (morphe-desktop-*-all.jar)
-          MORPHE_JAR_URL=$(python3 - <<'PY'
-          import json, os, urllib.request
-          token = os.environ.get("GH_TOKEN", "")
-          tag = os.environ.get("MORPHE_TAG", "").strip()
-          urls = []
-          if tag:
-              urls.append(f"https://api.github.com/repos/MorpheApp/morphe-desktop/releases/tags/{tag}")
-          urls.append("https://api.github.com/repos/MorpheApp/morphe-desktop/releases/latest")
-          headers = {"User-Agent": "github-actions-rvx-builder", "Accept": "application/vnd.github+json"}
-          if token:
-              headers["Authorization"] = f"Bearer {token}"
-          for url in urls:
-              try:
-                  req = urllib.request.Request(url, headers=headers)
-                  with urllib.request.urlopen(req, timeout=30) as r:
-                      data = json.loads(r.read().decode("utf-8"))
-                  for a in data.get("assets", []):
-                      if a["name"].endswith("-all.jar"):
-                          print(a["browser_download_url"])
-                          raise SystemExit(0)
-              except Exception:
-                  continue
-          raise SystemExit("Could not find morphe-desktop *-all.jar release asset")
-          PY
-          )
-          echo "Downloading Morphe CLI: $MORPHE_JAR_URL"
-          curl -fL "$MORPHE_JAR_URL" -o morphe-desktop.jar
-
-          # 2. Tải gói RVX patches (.mpp) từ lavinhoque33/revanced-patches
-          RVX_MPP_URL=$(python3 - <<'PY'
-          import json, os, urllib.request
-          token = os.environ.get("GH_TOKEN", "")
-          tag = os.environ.get("RVX_TAG", "").strip()
-          urls = []
-          if tag:
-              urls.append(f"https://api.github.com/repos/lavinhoque33/revanced-patches/releases/tags/{tag}")
-          urls.append("https://api.github.com/repos/lavinhoque33/revanced-patches/releases/latest")
-          headers = {"User-Agent": "github-actions-rvx-builder", "Accept": "application/vnd.github+json"}
-          if token:
-              headers["Authorization"] = f"Bearer {token}"
-          for url in urls:
-              try:
-                  req = urllib.request.Request(url, headers=headers)
-                  with urllib.request.urlopen(req, timeout=30) as r:
-                      data = json.loads(r.read().decode("utf-8"))
-                  for a in data.get("assets", []):
-                      if a["name"].lower().endswith(".mpp"):
-                          print(a["browser_download_url"])
-                          raise SystemExit(0)
-              except Exception:
-                  continue
-          raise SystemExit("Could not find lavinhoque33/revanced-patches .mpp release asset")
-          PY
-          )
-          echo "Downloading RVX Patches (.mpp): $RVX_MPP_URL"
-          curl -fL "$RVX_MPP_URL" -o patches-rvx.mpp
 
       - name: Resolve Versions from Reseam
         id: versions
@@ -190,63 +163,95 @@ jobs:
             --env-file /tmp/resolved_versions.env
           cat /tmp/resolved_versions.env >> "$GITHUB_ENV"
 
-      - name: Resolve Versions from RVX (lavinhoque33)
-        id: rvx_versions
-        env:
-          INPUT_RVX_YT_VER: ${{ inputs.rvx_yt_version }}
-          INPUT_RVX_YTM_VER: ${{ inputs.rvx_ytm_version }}
-          RVX_PATCHES_RAW_TAG: ${{ needs.check-updates.outputs.rvx_patches_raw_tag }}
-        run: |
-          python3 scripts/resolve_rvx_versions.py \
-            --ref "$RVX_PATCHES_RAW_TAG" \
-            --jar work/morphe-desktop.jar \
-            --bundle work/patches-rvx.mpp \
-            --yt-out youtube_rvx.txt \
-            --ytm-out youtube_music_rvx.txt \
-            --env-file /tmp/resolved_rvx_versions.env
-          cat /tmp/resolved_rvx_versions.env >> "$GITHUB_ENV"
-
       - name: Commit Resolved Versions
         run: |
           source /tmp/resolved_versions.env
-          source /tmp/resolved_rvx_versions.env
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add youtube.txt youtube_music.txt youtube_rvx.txt youtube_music_rvx.txt
+          git add youtube.txt youtube_music.txt
 
           if git diff --staged --quiet; then
             echo "No version changes to commit."
           else
-            git commit -m "chore: update versions YT=${YT_VER}, YTM=${YTM_VER}, RVX_YT=${RVX_YT_VER}, RVX_YTM=${RVX_YTM_VER}"
+            git commit -m "chore(reseam): update versions YT=${YT_VER}, YTM=${YTM_VER}"
+            git pull --rebase --autostash || true
             git push
           fi
 
-      - name: Download Exact Original APKs
+      - name: Restore Cached YouTube APK
+        id: cache_yt
+        uses: actions/cache@v4
+        with:
+          path: work/cache/yt-${{ env.YT_VER }}.apk
+          key: apk-yt-${{ env.YT_VER }}
+
+      - name: Restore Cached YouTube Music APK
+        id: cache_ytm
+        uses: actions/cache@v4
+        with:
+          path: work/cache/ytm-${{ env.YTM_VER }}.apk
+          key: apk-ytm-${{ env.YTM_VER }}
+
+      - name: Download Exact Original APKs in Parallel (aria2c)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq unzip wget
+          set -uo pipefail
           source /tmp/resolved_versions.env
-          source /tmp/resolved_rvx_versions.env
-          cd work
+          mkdir -p work/cache
 
-          python3 ../scripts/download_apk.py youtube ../youtube.txt yt_orig.apk
-          python3 ../scripts/download_apk.py ytm ../youtube_music.txt ytm_orig.apk
+          YT_CACHE="work/cache/yt-${YT_VER}.apk"
+          YTM_CACHE="work/cache/ytm-${YTM_VER}.apk"
 
-          if [ "$RVX_YT_VER" = "$YT_VER" ]; then
-            echo "RVX YouTube version ($RVX_YT_VER) matches Reseam; reusing yt_orig.apk"
-            cp yt_orig.apk yt_rvx_orig.apk
-          else
-            python3 ../scripts/download_apk.py youtube ../youtube_rvx.txt yt_rvx_orig.apk
+          NEED_YT=0
+          NEED_YTM=0
+          [ ! -s "$YT_CACHE" ] && NEED_YT=1
+          [ ! -s "$YTM_CACHE" ] && NEED_YTM=1
+
+          if [ "$NEED_YT" -eq 1 ] || [ "$NEED_YTM" -eq 1 ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq aria2 wget curl
           fi
 
-          if [ "$RVX_YTM_VER" = "$YTM_VER" ]; then
-            echo "RVX YouTube Music version ($RVX_YTM_VER) matches Reseam; reusing ytm_orig.apk"
-            cp ytm_orig.apk ytm_rvx_orig.apk
+          YT_PID=""
+          YTM_PID=""
+          if [ "$NEED_YT" -eq 1 ]; then
+            (cd work && python3 ../scripts/download_apk.py youtube ../youtube.txt "cache/yt-${YT_VER}.apk") > work/dl_yt.log 2>&1 &
+            YT_PID=$!
           else
-            python3 ../scripts/download_apk.py ytm ../youtube_music_rvx.txt ytm_rvx_orig.apk
+            echo "Cache hit: $YT_CACHE"
           fi
 
-          ls -lh yt_orig.apk ytm_orig.apk yt_rvx_orig.apk ytm_rvx_orig.apk
+          if [ "$NEED_YTM" -eq 1 ]; then
+            (cd work && python3 ../scripts/download_apk.py ytm ../youtube_music.txt "cache/ytm-${YTM_VER}.apk") > work/dl_ytm.log 2>&1 &
+            YTM_PID=$!
+          else
+            echo "Cache hit: $YTM_CACHE"
+          fi
+
+          FAILED=0
+          if [ -n "$YT_PID" ]; then
+            if ! wait "$YT_PID"; then
+              FAILED=1
+            fi
+            echo "=== YouTube Download Log ==="
+            cat work/dl_yt.log
+          fi
+
+          if [ -n "$YTM_PID" ]; then
+            if ! wait "$YTM_PID"; then
+              FAILED=1
+            fi
+            echo "=== YouTube Music Download Log ==="
+            cat work/dl_ytm.log
+          fi
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "One or more APK downloads failed."
+            exit 1
+          fi
+
+          ln -f "$YT_CACHE" work/yt_orig.apk || cp "$YT_CACHE" work/yt_orig.apk
+          ln -f "$YTM_CACHE" work/ytm_orig.apk || cp "$YTM_CACHE" work/ytm_orig.apk
+          ls -lh work/yt_orig.apk work/ytm_orig.apk
 
       - name: Patch YouTube & YouTube Music (Reseam)
         env:
@@ -267,69 +272,42 @@ jobs:
             --trust "$TRUST_KEY" \
             --output "youtube-music-reseam-${YTM_VER}.apk"
 
-      - name: Patch YouTube & YouTube Music (RVX / lavinhoque33)
-        run: |
-          cd work
-          source /tmp/resolved_rvx_versions.env
-          export MORPHE_DATA_DIR="$(pwd)/morphe-data"
-          mkdir -p "$MORPHE_DATA_DIR"
-
-          java -jar morphe-desktop.jar patch \
-            -p patches-rvx.mpp \
-            -o "youtube-rvx-${RVX_YT_VER}.apk" \
-            yt_rvx_orig.apk
-
-          java -jar morphe-desktop.jar patch \
-            -p patches-rvx.mpp \
-            -o "youtube-music-rvx-${RVX_YTM_VER}.apk" \
-            ytm_rvx_orig.apk
-
       - name: Generate Changelog
         run: |
           source /tmp/resolved_versions.env
-          source /tmp/resolved_rvx_versions.env
 
           CLI_TAG="${{ needs.check-updates.outputs.cli_tag }}"
           PATCHES_TAG="${{ needs.check-updates.outputs.patches_tag }}"
-          MORPHE_CLI_TAG="${{ needs.check-updates.outputs.morphe_cli_tag }}"
-          RVX_PATCHES_TAG="${{ needs.check-updates.outputs.rvx_patches_tag }}"
 
           cat <<EOF > CHANGELOG.md
-          # Reseam & RVX Build
+          # Reseam Build
 
-          ## Reseam
           - **YouTube version:** \`${YT_VER}\`
           - **YouTube Music version:** \`${YTM_VER}\`
           - **Reseam CLI (Reseam/reseam):** ${CLI_TAG}
           - **Reseam Patches (Reseam/patches):** ${PATCHES_TAG}
-
-          ## RVX (lavinhoque33)
-          - **YouTube (RVX) version:** \`${RVX_YT_VER}\`
-          - **YouTube Music (RVX) version:** \`${RVX_YTM_VER}\`
-          - **Morphe CLI (MorpheApp/morphe-desktop):** ${MORPHE_CLI_TAG}
-          - **RVX Patches (lavinhoque33/revanced-patches):** ${RVX_PATCHES_TAG}
           EOF
           cat CHANGELOG.md
 
       - name: Create Release & Upload APKs
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: build-${{ github.run_number }}
-          name: "Reseam & RVX Build (YT ${{ env.YT_VER }} / RVX ${{ env.RVX_YT_VER }})"
+          tag_name: reseam-build-${{ github.run_number }}
+          name: "Reseam Build (YT ${{ env.YT_VER }})"
           body_path: CHANGELOG.md
           files: |
             work/youtube-reseam-${{ env.YT_VER }}.apk
             work/youtube-music-reseam-${{ env.YTM_VER }}.apk
-            work/youtube-rvx-${{ env.RVX_YT_VER }}.apk
-            work/youtube-music-rvx-${{ env.RVX_YTM_VER }}.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Cleanup Old Workflow Runs (Keep 5) and Old Releases & Tags (Keep 1)
+      - name: Cleanup Old Reseam Runs (Keep 5) & Releases/Tags (Keep 1)
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CURRENT_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_FILE: build-youtube-reseam.yml
+          TAG_PREFIX: reseam-
           KEEP_RUNS: "5"
           KEEP_RELEASES: "1"
         run: python3 scripts/cleanup.py
