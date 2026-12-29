@@ -1,0 +1,304 @@
+name: Build YouTube & YouTube Music (RVX / lavinhoque33)
+
+on:
+  workflow_dispatch:
+    inputs:
+      rvx_yt_version:
+        description: 'Phiên bản YouTube RVX / lavinhoque33 (để trống để tự dò tự động)'
+        required: false
+        default: ''
+        type: string
+      rvx_ytm_version:
+        description: 'Phiên bản YouTube Music RVX / lavinhoque33 (để trống để tự dò tự động)'
+        required: false
+        default: ''
+        type: string
+      force_build:
+        description: 'Bắt buộc chạy build kể cả khi Morphe CLI và Patches không đổi'
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: '10 * * * *'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: build-rvx
+  cancel-in-progress: false
+
+jobs:
+  check-updates:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      morphe_cli_tag: ${{ steps.check.outputs.morphe_cli_tag }}
+      rvx_patches_tag: ${{ steps.check.outputs.rvx_patches_tag }}
+      morphe_cli_raw_tag: ${{ steps.check.outputs.morphe_cli_raw_tag }}
+      rvx_patches_raw_tag: ${{ steps.check.outputs.rvx_patches_raw_tag }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Check Morphe CLI & RVX Patches Against Latest rvx-* Release
+        id: check
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE: rvx
+          TAG_PREFIX: rvx-
+          FORCE_BUILD: ${{ inputs.force_build }}
+        run: python3 scripts/check_updates.py
+
+  build:
+    needs: check-updates
+    if: needs.check-updates.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '21'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download Morphe CLI & RVX (lavinhoque33) Patches Bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MORPHE_TAG: ${{ needs.check-updates.outputs.morphe_cli_raw_tag }}
+          RVX_TAG: ${{ needs.check-updates.outputs.rvx_patches_raw_tag }}
+        run: |
+          mkdir -p work
+          cd work
+
+          # 1. Tải Morphe CLI (morphe-desktop-*-all.jar)
+          MORPHE_JAR_URL=$(python3 - <<'PY'
+          import json, os, urllib.request
+          token = os.environ.get("GH_TOKEN", "")
+          tag = os.environ.get("MORPHE_TAG", "").strip()
+          urls = []
+          if tag:
+              urls.append(f"https://api.github.com/repos/MorpheApp/morphe-desktop/releases/tags/{tag}")
+          urls.append("https://api.github.com/repos/MorpheApp/morphe-desktop/releases/latest")
+          headers = {"User-Agent": "github-actions-rvx-builder", "Accept": "application/vnd.github+json"}
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+          for url in urls:
+              try:
+                  req = urllib.request.Request(url, headers=headers)
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      data = json.loads(r.read().decode("utf-8"))
+                  for a in data.get("assets", []):
+                      if a["name"].endswith("-all.jar"):
+                          print(a["browser_download_url"])
+                          raise SystemExit(0)
+              except Exception:
+                  continue
+          raise SystemExit("Could not find morphe-desktop *-all.jar release asset")
+          PY
+          )
+          echo "Downloading Morphe CLI: $MORPHE_JAR_URL"
+          curl -fL "$MORPHE_JAR_URL" -o morphe-desktop.jar
+
+          # 2. Tải gói RVX patches (.mpp) từ lavinhoque33/revanced-patches
+          RVX_MPP_URL=$(python3 - <<'PY'
+          import json, os, urllib.request
+          token = os.environ.get("GH_TOKEN", "")
+          tag = os.environ.get("RVX_TAG", "").strip()
+          urls = []
+          if tag:
+              urls.append(f"https://api.github.com/repos/lavinhoque33/revanced-patches/releases/tags/{tag}")
+          urls.append("https://api.github.com/repos/lavinhoque33/revanced-patches/releases/latest")
+          headers = {"User-Agent": "github-actions-rvx-builder", "Accept": "application/vnd.github+json"}
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+          for url in urls:
+              try:
+                  req = urllib.request.Request(url, headers=headers)
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      data = json.loads(r.read().decode("utf-8"))
+                  for a in data.get("assets", []):
+                      if a["name"].lower().endswith(".mpp"):
+                          print(a["browser_download_url"])
+                          raise SystemExit(0)
+              except Exception:
+                  continue
+          raise SystemExit("Could not find lavinhoque33/revanced-patches .mpp release asset")
+          PY
+          )
+          echo "Downloading RVX Patches (.mpp): $RVX_MPP_URL"
+          curl -fL "$RVX_MPP_URL" -o patches-rvx.mpp
+
+      - name: Resolve Versions from RVX (lavinhoque33)
+        id: rvx_versions
+        env:
+          INPUT_RVX_YT_VER: ${{ inputs.rvx_yt_version }}
+          INPUT_RVX_YTM_VER: ${{ inputs.rvx_ytm_version }}
+          RVX_PATCHES_RAW_TAG: ${{ needs.check-updates.outputs.rvx_patches_raw_tag }}
+        run: |
+          python3 scripts/resolve_rvx_versions.py \
+            --ref "$RVX_PATCHES_RAW_TAG" \
+            --jar work/morphe-desktop.jar \
+            --bundle work/patches-rvx.mpp \
+            --yt-out youtube_rvx.txt \
+            --ytm-out youtube_music_rvx.txt \
+            --env-file /tmp/resolved_rvx_versions.env
+          cat /tmp/resolved_rvx_versions.env >> "$GITHUB_ENV"
+
+      - name: Commit Resolved Versions
+        run: |
+          source /tmp/resolved_rvx_versions.env
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add youtube_rvx.txt youtube_music_rvx.txt
+
+          if git diff --staged --quiet; then
+            echo "No version changes to commit."
+          else
+            git commit -m "chore(rvx): update versions RVX_YT=${RVX_YT_VER}, RVX_YTM=${RVX_YTM_VER}"
+            git pull --rebase --autostash || true
+            git push
+          fi
+
+      - name: Restore Cached YouTube APK
+        id: cache_yt
+        uses: actions/cache@v4
+        with:
+          path: work/cache/yt-${{ env.RVX_YT_VER }}.apk
+          key: apk-yt-${{ env.RVX_YT_VER }}
+
+      - name: Restore Cached YouTube Music APK
+        id: cache_ytm
+        uses: actions/cache@v4
+        with:
+          path: work/cache/ytm-${{ env.RVX_YTM_VER }}.apk
+          key: apk-ytm-${{ env.RVX_YTM_VER }}
+
+      - name: Download Exact Original APKs in Parallel (aria2c)
+        run: |
+          set -uo pipefail
+          source /tmp/resolved_rvx_versions.env
+          mkdir -p work/cache
+
+          YT_CACHE="work/cache/yt-${RVX_YT_VER}.apk"
+          YTM_CACHE="work/cache/ytm-${RVX_YTM_VER}.apk"
+
+          NEED_YT=0
+          NEED_YTM=0
+          [ ! -s "$YT_CACHE" ] && NEED_YT=1
+          [ ! -s "$YTM_CACHE" ] && NEED_YTM=1
+
+          if [ "$NEED_YT" -eq 1 ] || [ "$NEED_YTM" -eq 1 ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq aria2 wget curl
+          fi
+
+          YT_PID=""
+          YTM_PID=""
+          if [ "$NEED_YT" -eq 1 ]; then
+            (cd work && python3 ../scripts/download_apk.py youtube ../youtube_rvx.txt "cache/yt-${RVX_YT_VER}.apk") > work/dl_rvx_yt.log 2>&1 &
+            YT_PID=$!
+          else
+            echo "Cache hit: $YT_CACHE"
+          fi
+
+          if [ "$NEED_YTM" -eq 1 ]; then
+            (cd work && python3 ../scripts/download_apk.py ytm ../youtube_music_rvx.txt "cache/ytm-${RVX_YTM_VER}.apk") > work/dl_rvx_ytm.log 2>&1 &
+            YTM_PID=$!
+          else
+            echo "Cache hit: $YTM_CACHE"
+          fi
+
+          FAILED=0
+          if [ -n "$YT_PID" ]; then
+            if ! wait "$YT_PID"; then
+              FAILED=1
+            fi
+            echo "=== RVX YouTube Download Log ==="
+            cat work/dl_rvx_yt.log
+          fi
+
+          if [ -n "$YTM_PID" ]; then
+            if ! wait "$YTM_PID"; then
+              FAILED=1
+            fi
+            echo "=== RVX YouTube Music Download Log ==="
+            cat work/dl_rvx_ytm.log
+          fi
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "One or more APK downloads failed."
+            exit 1
+          fi
+
+          ln -f "$YT_CACHE" work/yt_rvx_orig.apk || cp "$YT_CACHE" work/yt_rvx_orig.apk
+          ln -f "$YTM_CACHE" work/ytm_rvx_orig.apk || cp "$YTM_CACHE" work/ytm_rvx_orig.apk
+          ls -lh work/yt_rvx_orig.apk work/ytm_rvx_orig.apk
+
+      - name: Patch YouTube & YouTube Music (RVX / lavinhoque33)
+        run: |
+          cd work
+          source /tmp/resolved_rvx_versions.env
+          export MORPHE_DATA_DIR="$(pwd)/morphe-data"
+          mkdir -p "$MORPHE_DATA_DIR"
+
+          java -jar morphe-desktop.jar patch \
+            -p patches-rvx.mpp \
+            -o "youtube-rvx-${RVX_YT_VER}.apk" \
+            yt_rvx_orig.apk
+
+          java -jar morphe-desktop.jar patch \
+            -p patches-rvx.mpp \
+            -o "youtube-music-rvx-${RVX_YTM_VER}.apk" \
+            ytm_rvx_orig.apk
+
+      - name: Generate Changelog
+        run: |
+          source /tmp/resolved_rvx_versions.env
+
+          MORPHE_CLI_TAG="${{ needs.check-updates.outputs.morphe_cli_tag }}"
+          RVX_PATCHES_TAG="${{ needs.check-updates.outputs.rvx_patches_tag }}"
+
+          cat <<EOF > CHANGELOG.md
+          # RVX (lavinhoque33) Build
+
+          - **YouTube (RVX) version:** \`${RVX_YT_VER}\`
+          - **YouTube Music (RVX) version:** \`${RVX_YTM_VER}\`
+          - **Morphe CLI (MorpheApp/morphe-desktop):** ${MORPHE_CLI_TAG}
+          - **RVX Patches (lavinhoque33/revanced-patches):** ${RVX_PATCHES_TAG}
+          EOF
+          cat CHANGELOG.md
+
+      - name: Create Release & Upload APKs
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rvx-build-${{ github.run_number }}
+          name: "RVX Build (YT ${{ env.RVX_YT_VER }})"
+          body_path: CHANGELOG.md
+          files: |
+            work/youtube-rvx-${{ env.RVX_YT_VER }}.apk
+            work/youtube-music-rvx-${{ env.RVX_YTM_VER }}.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cleanup Old RVX Runs (Keep 5) & Releases/Tags (Keep 1)
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_FILE: build-youtube-rvx.yml
+          TAG_PREFIX: rvx-
+          KEEP_RUNS: "5"
+          KEEP_RELEASES: "1"
+        run: python3 scripts/cleanup.py

@@ -1,10 +1,12 @@
 import os
-import sys
-import subprocess
-import shutil
-import urllib.parse
-import time
 import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+import zipfile
 
 
 # ============================================================
@@ -83,74 +85,182 @@ if not output_filename:
 BASE = "https://www.apkmirror.com"
 V = version.replace(".", "-")
 UA = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/140.0.0.0 Mobile Safari/537.36"
+ARIA2_CONNECTIONS = os.environ.get("ARIA2_CONNECTIONS", "8").strip() or "8"
+MAX_HTML_RETRIES = 3
 
 
 # ============================================================
 # HELPERS
 # ============================================================
 
-def sleep(sec):
-    time.sleep(sec)
+def log(msg: str) -> None:
+    print(f"[{cfg['label']} {version}] {msg}", flush=True)
 
 
-def wget(url):
+def fetch_html(url: str) -> str:
+    if shutil.which("curl"):
+        try:
+            result = subprocess.run(
+                [
+                    "curl",
+                    "-fsSL",
+                    "--max-redirs", "10",
+                    "--connect-timeout", "20",
+                    "--max-time", "45",
+                    "--retry", "2",
+                    "-A", UA,
+                    url,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+            )
+            if result.returncode == 0 and result.stdout:
+                return result.stdout
+        except Exception as e:
+            log(f"curl error: {e}")
+
+    if shutil.which("wget"):
+        try:
+            result = subprocess.run(
+                [
+                    "wget",
+                    "-q",
+                    "--max-redirect=10",
+                    "--timeout=45",
+                    "--tries=2",
+                    "-U", UA,
+                    url,
+                    "-O", "-",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+            )
+            return result.stdout
+        except Exception as e:
+            log(f"wget error: {e}")
+
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        return resp.read().decode("utf-8", errors="ignore")
+
+
+def peek_remote_filename(url: str) -> str:
+    if not shutil.which("curl"):
+        return ""
     try:
-        result = subprocess.run(
+        res = subprocess.run(
             [
-                "wget",
-                "-q",
-                "--max-redirect=10",
-                "--timeout=60",
-                "--tries=3",
-                "-U",
-                UA,
+                "curl",
+                "-sIL",
+                "--max-redirs", "10",
+                "--connect-timeout", "10",
+                "--max-time", "20",
+                "-A", UA,
                 url,
-                "-O",
-                "-"
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
-            errors="ignore"
+            errors="ignore",
         )
-        return result.stdout
-    except Exception as e:
-        print(f"wget error: {e}")
-        return ""
+        headers = res.stdout or ""
+        matches = re.findall(r'content-disposition:.*filename\*?=[\'"]?(?:UTF-8\'\')?([^;\r\n"\']+)', headers, re.I)
+        if matches:
+            return urllib.parse.unquote(matches[-1].strip())
+        loc_matches = re.findall(r'^location:\s*(\S+)', headers, re.I | re.M)
+        if loc_matches:
+            return os.path.basename(urllib.parse.urlparse(loc_matches[-1]).path)
+    except Exception:
+        pass
+    return ""
 
 
-def download(url, filename):
+def download_with_aria2c(url: str, filename: str) -> None:
+    abs_path = os.path.abspath(filename)
+    out_dir = os.path.dirname(abs_path) or "."
+    out_name = os.path.basename(abs_path)
+    os.makedirs(out_dir, exist_ok=True)
+
+    cmd = [
+        "aria2c",
+        "--console-log-level=warn",
+        "--summary-interval=0",
+        "--allow-overwrite=true",
+        "--auto-file-renaming=false",
+        "--file-allocation=none",
+        "--check-certificate=true",
+        "--max-tries=5",
+        "--retry-wait=2",
+        "--connect-timeout=20",
+        "--timeout=60",
+        "-x", ARIA2_CONNECTIONS,
+        "-s", ARIA2_CONNECTIONS,
+        "-k", "1M",
+        "-U", UA,
+        "-d", out_dir,
+        "-o", out_name,
+        url,
+    ]
+    subprocess.run(cmd, check=True)
+
+
+def download_with_wget(url: str, filename: str) -> None:
     subprocess.run(
         [
             "wget",
             "-q",
-            "--show-progress",
             "--max-redirect=10",
-            "--timeout=180",
+            "--timeout=120",
             "--tries=5",
-            "-U",
-            UA,
+            "-U", UA,
             url,
-            "-O",
-            filename
+            "-O", filename,
         ],
-        check=True
+        check=True,
     )
 
 
-def clean_url(url):
+def download(url: str, filename: str) -> str:
+    if shutil.which("aria2c"):
+        try:
+            log(f"Downloading with aria2c (-x {ARIA2_CONNECTIONS} -s {ARIA2_CONNECTIONS})...")
+            download_with_aria2c(url, filename)
+            return "aria2c"
+        except Exception as exc:
+            log(f"aria2c failed ({exc}), falling back to wget...")
+            for stale in (filename, f"{filename}.aria2"):
+                if os.path.exists(stale):
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
+
+    if shutil.which("wget"):
+        log("Downloading with wget...")
+        download_with_wget(url, filename)
+        return "wget"
+
+    log("Downloading with urllib...")
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=180) as resp, open(filename, "wb") as out:
+        shutil.copyfileobj(resp, out)
+    return "urllib"
+
+
+def clean_url(url: str) -> str:
     if not url:
         return url
-    return (
-        url
-        .replace("&amp;", "&")
-        .replace("amp;", "")
-        .strip()
-    )
+    return url.replace("&amp;", "&").replace("amp;", "").strip()
 
 
-def absolute_url(url, base):
+def absolute_url(url: str, base: str):
     url = clean_url(url)
     if not url:
         return None
@@ -165,7 +275,7 @@ def absolute_url(url, base):
 # APKMIRROR PARSERS
 # ============================================================
 
-def find_download_button(html):
+def find_download_button(html: str):
     if not html:
         return None
 
@@ -174,16 +284,22 @@ def find_download_button(html):
         r'<a[^>]*class=["\'][^"\']*downloadButton[^"\']*["\'][^>]*href=["\']([^"\']+)["\']',
         r'<a[^>]*href=["\']([^"\']+)["\'][^>]*class=["\'][^"\']*downloadButton[^"\']*["\']',
     ]
-
     for pattern in patterns:
         match = re.search(pattern, html, re.IGNORECASE)
         if match and match.group(1):
             return clean_url(match.group(1))
-
     return None
 
 
-def find_here(html):
+def is_bundle_page(html: str) -> bool:
+    if not html:
+        return False
+    return bool(
+        re.search(r'<span[^>]*class=["\'][^"\']*apkm-badge[^"\']*["\'][^>]*>\s*BUNDLE\s*</span>', html, re.I)
+    )
+
+
+def find_here(html: str):
     if not html:
         return None
 
@@ -192,12 +308,10 @@ def find_here(html):
         r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>\s*here\s*</a>',
         r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>[\s\S]{0,300}?\bhere\b[\s\S]{0,300}?</a>',
     ]
-
     for pattern in patterns:
         match = re.search(pattern, html, re.IGNORECASE)
         if match and match.group(1):
             return clean_url(match.group(1))
-
     return None
 
 
@@ -205,32 +319,19 @@ def find_here(html):
 # FILE VALIDATION
 # ============================================================
 
-def check_file(filename):
+def check_file(filename: str) -> str:
     if not os.path.exists(filename):
         return "invalid"
 
     try:
-        result = subprocess.run(
-            ["unzip", "-l", filename],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="ignore"
-        )
-
-        out = result.stdout
-        if result.returncode != 0:
-            return "invalid"
-
-        if "base.apk" in out or "splits/" in out or "split_config." in out:
-            return "bundle"
-
-        if "AndroidManifest.xml" in out:
-            return "apk"
-
+        with zipfile.ZipFile(filename, "r") as zf:
+            names = zf.namelist()
+            if any(n == "base.apk" or n.startswith("splits/") or "split_config." in n for n in names):
+                return "bundle"
+            if "AndroidManifest.xml" in names:
+                return "apk"
     except Exception as e:
-        print(f"File check error: {e}")
+        log(f"File check error: {e}")
 
     return "invalid"
 
@@ -239,122 +340,110 @@ def check_file(filename):
 # CANDIDATE PROCESSOR
 # ============================================================
 
-def candidate(relative_path, number, total):
+def candidate(relative_path: str, number: int, total: int) -> bool:
     page = f"{BASE}/apk/{relative_path}"
-    temp = f"{app_key}-{number}.tmp"
+    temp = f"{app_key}-{os.getpid()}-{number}.tmp"
+    t0 = time.monotonic()
 
-    print()
-    print("======================================")
-    print(f"CANDIDATE {number}/{total}")
-    print(page)
-    print("======================================")
+    log(f"=== CANDIDATE {number}/{total}: {page} ===")
 
     try:
-        html = wget(page)
+        html = fetch_html(page)
         if not html:
-            raise Exception("Không tải được APKMirror page")
+            raise RuntimeError("Không tải được APKMirror page")
 
-        print("\nWaiting 15 seconds for downloadButton...")
-        for i in range(15, 0, -1):
-            sys.stdout.write(f"\rWaiting {i}s...")
-            sys.stdout.flush()
-            sleep(1)
-        print()
+        if is_bundle_page(html):
+            log("BUNDLE badge detected on variant page - skip before downloading.")
+            return False
 
         button = find_download_button(html)
         retry = 0
-        while not button and retry < 15:
+        while not button and retry < MAX_HTML_RETRIES:
             retry += 1
-            print(f"Retry downloadButton {retry}/15...")
-            sleep(1)
-            html = wget(page)
+            log(f"Retry downloadButton {retry}/{MAX_HTML_RETRIES}...")
+            time.sleep(2)
+            html = fetch_html(page)
+            if is_bundle_page(html):
+                log("BUNDLE badge detected on retry - skip.")
+                return False
             button = find_download_button(html)
 
         if not button:
-            raise Exception("Không tìm thấy downloadButton")
+            raise RuntimeError("Không tìm thấy downloadButton")
 
         download_page = absolute_url(button, page)
         if not download_page:
-            raise Exception("Download page URL không hợp lệ")
+            raise RuntimeError("Download page URL không hợp lệ")
 
-        print("\nDOWNLOAD PAGE:")
-        print(download_page)
+        log(f"DOWNLOAD PAGE: {download_page}")
 
-        html2 = wget(download_page)
+        html2 = fetch_html(download_page)
         if not html2:
-            raise Exception("Không tải được download page")
-
-        print("\nWaiting 15 seconds for 'here'...")
-        for i in range(15, 0, -1):
-            sys.stdout.write(f"\rWaiting {i}s...")
-            sys.stdout.flush()
-            sleep(1)
-        print()
+            raise RuntimeError("Không tải được download page")
 
         real_url = find_here(html2)
         retry = 0
-        while not real_url and retry < 15:
+        while not real_url and retry < MAX_HTML_RETRIES:
             retry += 1
-            print(f"Retry final URL {retry}/15...")
-            sleep(1)
-            html2 = wget(download_page)
+            log(f"Retry final URL {retry}/{MAX_HTML_RETRIES}...")
+            time.sleep(2)
+            html2 = fetch_html(download_page)
             real_url = find_here(html2)
 
         if not real_url:
-            raise Exception("Không tìm thấy link here")
+            raise RuntimeError("Không tìm thấy link 'here'")
 
         real_url = absolute_url(real_url, download_page)
         if not real_url:
-            raise Exception("Final download URL không hợp lệ")
+            raise RuntimeError("Final download URL không hợp lệ")
 
-        print("\nREAL DOWNLOAD:")
-        print(real_url)
+        remote_name = peek_remote_filename(real_url)
+        if remote_name.lower().endswith((".apkm", ".xapk", ".apks")):
+            log(f"Remote filename is bundle ({remote_name}) - skip before downloading.")
+            return False
 
-        if os.path.exists(temp):
-            os.remove(temp)
+        log(f"REAL DOWNLOAD: {real_url}")
 
-        print("\nDownloading APK...")
-        download(real_url, temp)
+        for stale in (temp, f"{temp}.aria2"):
+            if os.path.exists(stale):
+                os.remove(stale)
+
+        dl_start = time.monotonic()
+        tool_used = download(real_url, temp)
+        dl_sec = time.monotonic() - dl_start
 
         file_type = check_file(temp)
-        print("\nFILE TYPE:", file_type)
-
-        if file_type == "bundle":
-            print("Bundle detected - skip.")
-            if os.path.exists(temp):
-                os.remove(temp)
-            return False
+        log(f"FILE TYPE: {file_type} (downloaded via {tool_used} in {dl_sec:.1f}s)")
 
         if file_type != "apk":
-            print("Invalid APK - skip.")
-            if os.path.exists(temp):
-                os.remove(temp)
+            log(f"Skipping ({file_type}).")
+            for stale in (temp, f"{temp}.aria2"):
+                if os.path.exists(stale):
+                    os.remove(stale)
             return False
 
+        out_parent = os.path.dirname(os.path.abspath(output_filename))
+        if out_parent:
+            os.makedirs(out_parent, exist_ok=True)
         if os.path.exists(output_filename):
             os.remove(output_filename)
 
         shutil.move(temp, output_filename)
         size_mb = os.path.getsize(output_filename) / 1024 / 1024
+        total_sec = time.monotonic() - t0
+        speed_mb_s = (size_mb / dl_sec) if dl_sec > 0 else 0.0
 
-        print()
-        print("======================================")
-        print("NORMAL APK FOUND")
-        print("======================================")
-        print("FILE:", output_filename)
-        print("SIZE:", f"{size_mb:.2f} MB")
-        print()
-
+        log(f"SUCCESS: {output_filename} | {size_mb:.2f} MB | dl={dl_sec:.1f}s ({speed_mb_s:.2f} MB/s) | total={total_sec:.1f}s")
         return True
 
     except Exception as error:
-        print()
-        print(f"Candidate {number} failed: {error}")
-        if os.path.exists(temp):
-            try:
-                os.remove(temp)
-            except Exception:
-                pass
+        log(f"Candidate {number} failed: {error}")
+        for stale in (temp, f"{temp}.aria2"):
+            if os.path.exists(stale):
+                try:
+                    os.remove(stale)
+                except OSError:
+                    pass
         return False
 
 
@@ -362,7 +451,7 @@ def candidate(relative_path, number, total):
 # MAIN
 # ============================================================
 
-def main():
+def main() -> None:
     prefix_dir = f"{cfg['dir_prefix']}-{V}-release"
     slug = f"{cfg['slug_prefix']}-{V}"
 
@@ -373,29 +462,21 @@ def main():
         f"{prefix_dir}/{slug}-4-android-apk-download/",
     ]
 
-    print("======================================")
-    print(f"{cfg['label']} APKMirror Downloader")
-    print("======================================")
-    print("PACKAGE:", cfg["pkg"])
-    print("VERSION:", version)
-    print("OUTPUT:", output_filename)
-    print("======================================")
+    log(f"Starting APKMirror download (pkg={cfg['pkg']}, out={output_filename}, aria2c={bool(shutil.which('aria2c'))})")
 
     for i, path in enumerate(candidates, start=1):
         if candidate(path, i, len(candidates)):
             return
 
-    raise Exception(f"Không tìm thấy NORMAL APK cho {cfg['label']} {version}")
+    raise RuntimeError(f"Không tìm thấy NORMAL APK cho {cfg['label']} {version}")
 
 
 if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print("\nERROR: Interrupted by user")
+        log("Interrupted by user")
         sys.exit(130)
     except Exception as error:
-        print("\n======================================")
-        print("ERROR:", error)
-        print("======================================")
+        log(f"ERROR: {error}")
         sys.exit(1)
