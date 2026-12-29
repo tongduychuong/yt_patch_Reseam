@@ -19,7 +19,7 @@ on:
         default: false
         type: boolean
   schedule:
-    - cron: '10 * * * *'
+    - cron: '0 21 * * *' # 04:00 AM UTC+7 (giờ Việt Nam)
 
 permissions:
   contents: write

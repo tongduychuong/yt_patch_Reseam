@@ -14,8 +14,8 @@ Repository tự động build **YouTube** và **YouTube Music** bằng 2 workflo
 
 ## Cấu trúc thư mục
 
-- `.github/workflows/build-youtube-reseam.yml`: Workflow riêng cho Reseam (cron `0 * * * *`).
-- `.github/workflows/build-youtube-rvx.yml`: Workflow riêng cho RVX / lavinhoque33 (cron `10 * * * *`).
+- `.github/workflows/build-youtube-reseam.yml`: Workflow riêng cho Reseam (cron `0 21 * * *` — 04:00 AM giờ Việt Nam).
+- `.github/workflows/build-youtube-rvx.yml`: Workflow riêng cho RVX / lavinhoque33 (cron `0 21 * * *` — 04:00 AM giờ Việt Nam).
 - `scripts/check_updates.py`: Kiểm tra bản mới tách riêng theo `SOURCE=reseam|rvx` và `TAG_PREFIX`.
 - `scripts/resolve_versions.py`: Dò phiên bản YouTube / YouTube Music cho Reseam (`youtube.txt`, `youtube_music.txt`).
 - `scripts/resolve_rvx_versions.py`: Dò phiên bản YouTube / YouTube Music cho RVX (`youtube_rvx.txt`, `youtube_music_rvx.txt`).
