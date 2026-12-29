@@ -77,9 +77,13 @@ def main() -> None:
 
     latest_cli = resolve_repo_tag("Reseam/reseam", token)
     latest_patches = resolve_repo_tag("Reseam/patches", token)
+    latest_morphe_cli = resolve_repo_tag("MorpheApp/morphe-desktop", token)
+    latest_rvx_patches = resolve_repo_tag("lavinhoque33/revanced-patches", token)
 
     prev_cli = ""
     prev_patches = ""
+    prev_morphe_cli = ""
+    prev_rvx_patches = ""
 
     try:
         rel = gh_get_json(f"https://api.github.com/repos/{repo}/releases/latest", token)
@@ -87,8 +91,10 @@ def main() -> None:
 
         prev_cli = extract_tag_for_keyword("Reseam/reseam", body)
         prev_patches = extract_tag_for_keyword("Reseam/patches", body)
+        prev_morphe_cli = extract_tag_for_keyword("MorpheApp/morphe-desktop", body)
+        prev_rvx_patches = extract_tag_for_keyword("lavinhoque33/revanced-patches", body)
 
-        if not prev_cli or not prev_patches:
+        if not prev_cli or not prev_patches or not prev_morphe_cli or not prev_rvx_patches:
             print("DEBUG release body:")
             print(body)
     except urllib.error.HTTPError as e:
@@ -97,14 +103,23 @@ def main() -> None:
         else:
             raise
 
-    changed = (latest_cli != prev_cli) or (latest_patches != prev_patches)
+    changed = (
+        (latest_cli != prev_cli)
+        or (latest_patches != prev_patches)
+        or (latest_morphe_cli != prev_morphe_cli)
+        or (latest_rvx_patches != prev_rvx_patches)
+    )
     should_build = changed or force
 
     cli_link_tag = f"[{latest_cli}](https://github.com/Reseam/reseam/releases/tag/{latest_cli})"
     patches_link_tag = f"[{latest_patches}](https://github.com/Reseam/patches/releases/tag/{latest_patches})"
+    morphe_cli_link_tag = f"[{latest_morphe_cli}](https://github.com/MorpheApp/morphe-desktop/releases/tag/{latest_morphe_cli})"
+    rvx_patches_link_tag = f"[{latest_rvx_patches}](https://github.com/lavinhoque33/revanced-patches/releases/tag/{latest_rvx_patches})"
 
-    print(f"Latest release CLI:     {prev_cli or '(none)'} -> Current: {latest_cli}")
-    print(f"Latest release Patches: {prev_patches or '(none)'} -> Current: {latest_patches}")
+    print(f"Latest release Reseam CLI:     {prev_cli or '(none)'} -> Current: {latest_cli}")
+    print(f"Latest release Reseam Patches: {prev_patches or '(none)'} -> Current: {latest_patches}")
+    print(f"Latest release Morphe CLI:     {prev_morphe_cli or '(none)'} -> Current: {latest_morphe_cli}")
+    print(f"Latest release RVX Patches:    {prev_rvx_patches or '(none)'} -> Current: {latest_rvx_patches}")
     print(f"Changed: {changed} | Force: {force} | Should build: {should_build}")
 
     github_output = os.environ.get("GITHUB_OUTPUT", "").strip()
@@ -113,6 +128,10 @@ def main() -> None:
             out.write(f"should_build={'true' if should_build else 'false'}\n")
             out.write(f"cli_tag={cli_link_tag}\n")
             out.write(f"patches_tag={patches_link_tag}\n")
+            out.write(f"morphe_cli_tag={morphe_cli_link_tag}\n")
+            out.write(f"rvx_patches_tag={rvx_patches_link_tag}\n")
+            out.write(f"morphe_cli_raw_tag={latest_morphe_cli}\n")
+            out.write(f"rvx_patches_raw_tag={latest_rvx_patches}\n")
 
 
 if __name__ == "__main__":
