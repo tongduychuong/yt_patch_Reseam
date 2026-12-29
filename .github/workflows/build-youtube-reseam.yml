@@ -301,13 +301,14 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Cleanup Old Reseam Runs (Keep 5) & Releases/Tags (Keep 1)
+      - name: Cleanup Old Runs (Keep 5) & Keep 1 Release Each (Reseam & RVX)
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CURRENT_RUN_ID: ${{ github.run_id }}
           WORKFLOW_FILE: build-youtube-reseam.yml
-          TAG_PREFIX: reseam-
+          KEEP_PREFIXES: "reseam-,rvx-"
+          LEGACY_PREFIXES: "build-"
           KEEP_RUNS: "5"
           KEEP_RELEASES: "1"
         run: python3 scripts/cleanup.py

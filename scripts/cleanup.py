@@ -42,47 +42,86 @@ def cleanup_workflow_runs(
                 print(f"[{scope}] Skip run {rid} (HTTP {e.code})")
 
 
+def delete_release_and_tag(repo: str, headers: dict, rel: dict, kept_tags: set[str], scope: str) -> None:
+    rel_id = rel.get("id")
+    tag_name = (rel.get("tag_name") or "").strip()
+    if rel_id:
+        try:
+            gh_req("DELETE", f"https://api.github.com/repos/{repo}/releases/{rel_id}", headers)
+            print(f"[{scope}] Deleted old release: {tag_name or rel_id}")
+        except urllib.error.HTTPError as e:
+            print(f"[{scope}] Failed to delete release {rel_id}: HTTP {e.code}")
+
+    if tag_name and tag_name not in kept_tags:
+        try:
+            gh_req("DELETE", f"https://api.github.com/repos/{repo}/git/refs/tags/{tag_name}", headers)
+            print(f"[{scope}] Deleted old git tag: {tag_name}")
+        except urllib.error.HTTPError as e:
+            print(f"[{scope}] Skip deleting tag {tag_name} (HTTP {e.code})")
+
+
 def cleanup_releases_and_tags(
     repo: str,
     headers: dict,
     keep_count: int = 1,
     tag_prefix: str = "",
+    keep_prefixes: list[str] | None = None,
+    legacy_prefixes: list[str] | None = None,
 ) -> None:
-    releases = gh_req("GET", f"https://api.github.com/repos/{repo}/releases?per_page=100", headers) or []
-
-    if tag_prefix:
-        releases = [r for r in releases if (r.get("tag_name") or "").strip().startswith(tag_prefix)]
-
-    releases.sort(
+    all_releases = gh_req("GET", f"https://api.github.com/repos/{repo}/releases?per_page=100", headers) or []
+    all_releases.sort(
         key=lambda rel: (rel.get("published_at") or "", rel.get("id") or 0),
         reverse=True,
     )
 
-    kept_releases = releases[:keep_count]
-    kept_tags = {
-        (rel.get("tag_name") or "").strip()
-        for rel in kept_releases
-        if (rel.get("tag_name") or "").strip()
-    }
-    scope = f"prefix='{tag_prefix}'" if tag_prefix else "all releases"
-    print(f"[{scope}] Keeping latest release(s): {', '.join(sorted(kept_tags)) or '(none)'}")
+    prefixes = [p.strip() for p in (keep_prefixes or []) if p.strip()]
+    if not prefixes and tag_prefix:
+        prefixes = [tag_prefix.strip()]
 
-    for rel in releases[keep_count:]:
-        rel_id = rel.get("id")
-        tag_name = (rel.get("tag_name") or "").strip()
-        if rel_id:
-            try:
-                gh_req("DELETE", f"https://api.github.com/repos/{repo}/releases/{rel_id}", headers)
-                print(f"[{scope}] Deleted old release: {tag_name or rel_id}")
-            except urllib.error.HTTPError as e:
-                print(f"[{scope}] Failed to delete release {rel_id}: HTTP {e.code}")
+    kept_tags: set[str] = set()
+    to_delete: list[tuple[str, dict]] = []
 
-        if tag_name and tag_name not in kept_tags:
-            try:
-                gh_req("DELETE", f"https://api.github.com/repos/{repo}/git/refs/tags/{tag_name}", headers)
-                print(f"[{scope}] Deleted old git tag: {tag_name}")
-            except urllib.error.HTTPError as e:
-                print(f"[{scope}] Skip deleting tag {tag_name} (HTTP {e.code})")
+    if prefixes:
+        has_kept_reseam = False
+        for prefix in prefixes:
+            group = [r for r in all_releases if (r.get("tag_name") or "").strip().startswith(prefix)]
+            kept_group = group[:keep_count]
+            group_kept_tags = {
+                (rel.get("tag_name") or "").strip()
+                for rel in kept_group
+                if (rel.get("tag_name") or "").strip()
+            }
+            kept_tags.update(group_kept_tags)
+            if prefix == "reseam-" and kept_group:
+                has_kept_reseam = True
+            print(f"[prefix='{prefix}'] Keeping latest release(s): {', '.join(sorted(group_kept_tags)) or '(none)'}")
+            for rel in group[keep_count:]:
+                to_delete.append((f"prefix='{prefix}'", rel))
+
+        for lp in (legacy_prefixes or []):
+            lp = lp.strip()
+            if not lp:
+                continue
+            # Chỉ xóa release legacy (build-*) khi đã có ít nhất 1 release reseam-* mới
+            if lp == "build-" and not has_kept_reseam:
+                print(f"[legacy='{lp}'] Skipping cleanup until a 'reseam-*' release exists.")
+                continue
+            legacy_group = [r for r in all_releases if (r.get("tag_name") or "").strip().startswith(lp)]
+            for rel in legacy_group:
+                to_delete.append((f"legacy='{lp}'", rel))
+    else:
+        kept_releases = all_releases[:keep_count]
+        kept_tags = {
+            (rel.get("tag_name") or "").strip()
+            for rel in kept_releases
+            if (rel.get("tag_name") or "").strip()
+        }
+        print(f"[all releases] Keeping latest release(s): {', '.join(sorted(kept_tags)) or '(none)'}")
+        for rel in all_releases[keep_count:]:
+            to_delete.append(("all releases", rel))
+
+    for scope, rel in to_delete:
+        delete_release_and_tag(repo, headers, rel, kept_tags, scope)
 
 
 def main() -> None:
@@ -93,6 +132,8 @@ def main() -> None:
     keep_releases = int(os.environ.get("KEEP_RELEASES", "1"))
     workflow_file = os.environ.get("WORKFLOW_FILE", "").strip()
     tag_prefix = os.environ.get("TAG_PREFIX", "").strip()
+    keep_prefixes = [p.strip() for p in os.environ.get("KEEP_PREFIXES", "").split(",") if p.strip()]
+    legacy_prefixes = [p.strip() for p in os.environ.get("LEGACY_PREFIXES", "").split(",") if p.strip()]
 
     headers = {
         "User-Agent": "github-actions-cleanup",
@@ -112,6 +153,8 @@ def main() -> None:
         headers,
         keep_count=keep_releases,
         tag_prefix=tag_prefix,
+        keep_prefixes=keep_prefixes,
+        legacy_prefixes=legacy_prefixes,
     )
 
 

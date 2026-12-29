@@ -292,13 +292,14 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Cleanup Old RVX Runs (Keep 5) & Releases/Tags (Keep 1)
+      - name: Cleanup Old Runs (Keep 5) & Keep 1 Release Each (Reseam & RVX)
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CURRENT_RUN_ID: ${{ github.run_id }}
           WORKFLOW_FILE: build-youtube-rvx.yml
-          TAG_PREFIX: rvx-
+          KEEP_PREFIXES: "reseam-,rvx-"
+          LEGACY_PREFIXES: "build-"
           KEEP_RUNS: "5"
           KEEP_RELEASES: "1"
         run: python3 scripts/cleanup.py
