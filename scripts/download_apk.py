@@ -275,28 +275,29 @@ def absolute_url(url: str, base: str):
 # APKMIRROR PARSERS
 # ============================================================
 
-def find_download_button(html: str):
+def find_download_button(html: str) -> tuple[str | None, str]:
     if not html:
-        return None
+        return None, ""
 
     patterns = [
-        r'downloadButton[\s\S]{0,2000}?href=["\']([^"\']+)["\']',
-        r'<a[^>]*class=["\'][^"\']*downloadButton[^"\']*["\'][^>]*href=["\']([^"\']+)["\']',
-        r'<a[^>]*href=["\']([^"\']+)["\'][^>]*class=["\'][^"\']*downloadButton[^"\']*["\']',
+        r'<a[^>]*class=["\'][^"\']*downloadButton[^"\']*["\'][^>]*href=["\']([^"\']+)["\'][^>]*>([\s\S]{0,300}?)</a>',
+        r'<a[^>]*href=["\']([^"\']+)["\'][^>]*class=["\'][^"\']*downloadButton[^"\']*["\'][^>]*>([\s\S]{0,300}?)</a>',
     ]
     for pattern in patterns:
         match = re.search(pattern, html, re.IGNORECASE)
         if match and match.group(1):
-            return clean_url(match.group(1))
-    return None
+            inner_text = re.sub(r"<[^>]+>", " ", match.group(2) or "")
+            inner_text = " ".join(inner_text.split())
+            return clean_url(match.group(1)), inner_text
+
+    fallback = re.search(r'downloadButton[\s\S]{0,2000}?href=["\']([^"\']+)["\']', html, re.IGNORECASE)
+    if fallback and fallback.group(1):
+        return clean_url(fallback.group(1)), ""
+    return None, ""
 
 
-def is_bundle_page(html: str) -> bool:
-    if not html:
-        return False
-    return bool(
-        re.search(r'<span[^>]*class=["\'][^"\']*apkm-badge[^"\']*["\'][^>]*>\s*BUNDLE\s*</span>', html, re.I)
-    )
+def is_bundle_button_text(button_text: str) -> bool:
+    return "bundle" in (button_text or "").lower()
 
 
 def find_here(html: str):
@@ -352,30 +353,27 @@ def candidate(relative_path: str, number: int, total: int) -> bool:
         if not html:
             raise RuntimeError("Không tải được APKMirror page")
 
-        if is_bundle_page(html):
-            log("BUNDLE badge detected on variant page - skip before downloading.")
-            return False
-
-        button = find_download_button(html)
+        button, button_text = find_download_button(html)
         retry = 0
         while not button and retry < MAX_HTML_RETRIES:
             retry += 1
             log(f"Retry downloadButton {retry}/{MAX_HTML_RETRIES}...")
             time.sleep(2)
             html = fetch_html(page)
-            if is_bundle_page(html):
-                log("BUNDLE badge detected on retry - skip.")
-                return False
-            button = find_download_button(html)
+            button, button_text = find_download_button(html)
 
         if not button:
             raise RuntimeError("Không tìm thấy downloadButton")
+
+        if is_bundle_button_text(button_text):
+            log(f"Download button indicates bundle ('{button_text}') - skip before downloading.")
+            return False
 
         download_page = absolute_url(button, page)
         if not download_page:
             raise RuntimeError("Download page URL không hợp lệ")
 
-        log(f"DOWNLOAD PAGE: {download_page}")
+        log(f"DOWNLOAD PAGE ({button_text or 'button'}): {download_page}")
 
         html2 = fetch_html(download_page)
         if not html2:
